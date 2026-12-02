@@ -2,8 +2,8 @@ import { useState, useEffect, useRef, createContext, useContext } from "react";
 import { io } from "socket.io-client";
 
 // ─── CONFIG ──────────────────────────────────────────────────────────────────
-const API = "https://your-backend.onrender.com"; // ← REPLACE with your Render URL
-const socket = io(API, { transports: ["websocket", "polling"] });
+const API = (import.meta.env.VITE_API_URL || "http://localhost:5000").replace(/\/+$/, "");
+const socket = io(API, { autoConnect: false, transports: ["websocket", "polling"] });
 
 // ─── AUTH CONTEXT ─────────────────────────────────────────────────────────────
 const AuthContext = createContext(null);
@@ -343,6 +343,7 @@ const ResidentsPage = () => {
   const [search, setSearch] = useState("");
   const [showModal, setShowModal] = useState(false);
   const [showPrivateModal, setShowPrivateModal] = useState(null);
+  const [newResidentPassword, setNewResidentPassword] = useState(null);
   const [form, setForm] = useState({ first_name: "", last_name: "", flat: "", phone: "", nid: "", members: "" });
   const [pvForm, setPvForm] = useState({ title: "", content: "" });
 
@@ -350,10 +351,23 @@ const ResidentsPage = () => {
   useEffect(() => { load(); }, []);
 
   const addFamily = async () => {
-    if (!form.first_name || !form.last_name || !form.flat) { toast("Please fill all required fields", "error"); return; }
-    const res = await authFetch("/api/admin/add_family", { method: "POST", body: JSON.stringify(form) });
+    const members = Number(form.members);
+    if (!form.first_name || !form.last_name || !form.flat || !form.phone || !form.nid || !Number.isInteger(members) || members < 1) {
+      toast("Fill all required fields and enter a valid member count", "error");
+      return;
+    }
+    const res = await authFetch("/api/admin/add_family", {
+      method: "POST",
+      body: JSON.stringify({ ...form, members }),
+    });
     const data = await res.json();
-    if (data.status === "success") { toast(data.message); setShowModal(false); load(); setForm({ first_name: "", last_name: "", flat: "", phone: "", nid: "", members: "" }); }
+    if (data.status === "success") {
+      toast(data.message);
+      setShowModal(false);
+      setNewResidentPassword(data.temp_password);
+      load();
+      setForm({ first_name: "", last_name: "", flat: "", phone: "", nid: "", members: "" });
+    }
     else toast(data.message, "error");
   };
 
@@ -426,16 +440,21 @@ const ResidentsPage = () => {
         <Modal title="Add New Resident" onClose={() => setShowModal(false)}>
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-3">
-              <Field label="First Name *" value={form.first_name} onChange={e => setForm({ ...form, first_name: e.target.value })} />
-              <Field label="Last Name *" value={form.last_name} onChange={e => setForm({ ...form, last_name: e.target.value })} />
+                <Field label="First Name *" required value={form.first_name} onChange={e => setForm({ ...form, first_name: e.target.value })} />
+                <Field label="Last Name *" required value={form.last_name} onChange={e => setForm({ ...form, last_name: e.target.value })} />
             </div>
-            <Field label="Flat No. *" placeholder="e.g. 3A" value={form.flat} onChange={e => setForm({ ...form, flat: e.target.value })} />
-            <Field label="Phone" value={form.phone} onChange={e => setForm({ ...form, phone: e.target.value })} />
-            <Field label="NID" value={form.nid} onChange={e => setForm({ ...form, nid: e.target.value })} />
-            <Field label="Members Count" type="number" value={form.members} onChange={e => setForm({ ...form, members: e.target.value })} />
-            <p className="text-xs text-slate-400">Default password: <code className="bg-slate-100 px-1 rounded">123456</code></p>
+              <Field label="Flat No. *" required placeholder="e.g. 3A" value={form.flat} onChange={e => setForm({ ...form, flat: e.target.value })} />
+              <Field label="Phone *" required value={form.phone} onChange={e => setForm({ ...form, phone: e.target.value })} />
+              <Field label="NID *" required value={form.nid} onChange={e => setForm({ ...form, nid: e.target.value })} />
+              <Field label="Members Count *" required type="number" min="1" step="1" value={form.members} onChange={e => setForm({ ...form, members: e.target.value })} />
             <button onClick={addFamily} className="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-2.5 rounded-lg transition">Add Resident</button>
           </div>
+        </Modal>
+      )}
+      {newResidentPassword && (
+        <Modal title="Resident added" onClose={() => setNewResidentPassword(null)}>
+          <p className="text-sm text-slate-600">Share this temporary password with the resident. They must change it after signing in.</p>
+          <code className="block mt-3 rounded bg-slate-100 p-3 text-slate-800 break-all">{newResidentPassword}</code>
         </Modal>
       )}
       {showPrivateModal && (
@@ -648,7 +667,7 @@ const ComplaintsPage = ({ role }) => {
 };
 
 // ─── CHAT PAGE (REAL SOCKET.IO) ───────────────────────────────────────────────
-const ChatPage = ({ userName }) => {
+const ChatPage = ({ userName, userId }) => {
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState("");
   const bottomRef = useRef(null);
@@ -659,29 +678,38 @@ const ChatPage = ({ userName }) => {
       .then(r => r.json())
       .then(msgs => {
         if (Array.isArray(msgs)) {
-          setMessages(msgs.map(m => ({ ...m, type: m.sender === userName ? "sent" : "received" })));
+          setMessages(msgs.map(m => ({
+            ...m,
+            type: m.type || (m.sender === userName ? "sent" : "received"),
+          })));
         }
       })
       .catch(() => {});
 
     // Listen for live messages via socket
-    socket.on("receive_message", (data) => {
+    const handleMessage = (data) => {
       setMessages(prev => {
         // Avoid duplicate if we sent it
         const isDuplicate = prev.some(m => m.id === data.id);
         if (isDuplicate) return prev;
-        return [...prev, { ...data, type: data.sender === userName ? "sent" : "received" }];
+        const isSender = data.sender_id === userId || (!data.sender_id && data.sender === userName);
+        return [...prev, { ...data, type: isSender ? "sent" : "received" }];
       });
-    });
+    };
+    socket.on("receive_message", handleMessage);
+    socket.connect();
 
-    return () => socket.off("receive_message");
-  }, [userName]);
+    return () => {
+      socket.off("receive_message", handleMessage);
+      socket.disconnect();
+    };
+  }, [userName, userId]);
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
 
   const send = () => {
     if (!text.trim()) return;
-    const msg = { id: Date.now(), sender: userName, text: text.trim() };
+    const msg = { id: Date.now(), sender: userName, sender_id: userId, text: text.trim() };
     socket.emit("send_message", msg);
     setText("");
   };
@@ -767,7 +795,7 @@ export default function App() {
       authFetch("/api/user_info")
         .then(r => r.json())
         .then(data => {
-          if (data.status === "success") setUser({ role: data.role, full_name: data.full_name });
+          if (data.status === "success") setUser({ role: data.role, full_name: data.full_name, user_id: data.user_id });
         })
         .catch(() => {})
         .finally(() => setChecking(false));
@@ -796,7 +824,7 @@ export default function App() {
       case "apartments":      return <ApartmentsPage />;
       case "notices":         return <NoticesPage role={user.role} />;
       case "complaints":      return <ComplaintsPage role={user.role} />;
-      case "chat":            return <ChatPage userName={user.full_name} />;
+      case "chat":            return <ChatPage userName={user.full_name} userId={user.user_id} />;
       case "change_password": return <ChangePasswordPage />;
       default:                return null;
     }
