@@ -18,12 +18,20 @@ CORS(app, resources={r"/*": {"origins": "*"}})
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
 
 # --- CONFIGURATION ---
-# FIX #4: JWT secret key now comes from environment variable
-app.config["JWT_SECRET_KEY"] = os.environ.get("JWT_SECRET_KEY", secrets.token_hex(32))
+IS_PRODUCTION = (
+    os.environ.get("APP_ENV", "").lower() == "production"
+    or os.environ.get("RENDER", "").lower() == "true"
+)
+JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
+if IS_PRODUCTION and not JWT_SECRET_KEY:
+    raise RuntimeError("JWT_SECRET_KEY must be configured in production.")
+app.config["JWT_SECRET_KEY"] = JWT_SECRET_KEY or secrets.token_hex(32)
 jwt = JWTManager(app)
 
 # --- POSTGRESQL/SQLITE CONFIGURATION ---
 DATABASE_URL = os.environ.get('DATABASE_URL')
+if IS_PRODUCTION and not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL must be configured in production.")
 if DATABASE_URL:
     DATABASE_URL = DATABASE_URL.replace('postgres://', 'postgresql://', 1)
     app.config['SQLALCHEMY_DATABASE_URI'] = DATABASE_URL
@@ -84,6 +92,14 @@ class ChatMessage(db.Model):
     timestamp = db.Column(db.DateTime, default=datetime.datetime.utcnow)  # FIX #1
 
 
+def initialize_database():
+    with app.app_context():
+        db.create_all()
+
+
+initialize_database()
+
+
 # --- AUTH ROUTES ---
 @app.route('/login', methods=['POST', 'OPTIONS'])
 @cross_origin()
@@ -142,6 +158,7 @@ def get_user_info():
         flat_no = user.apartment.unit_number
     return jsonify({
         "status": "success",
+        "user_id": user.id,
         "full_name": user.full_name,
         "email": user.email,
         "phone": user.phone,
@@ -442,40 +459,47 @@ def handle_message(data):
     }, broadcast=True)
 
 
-# --- ONE-TIME SETUP ROUTE FOR POSTGRESQL MIGRATION ---
-# FIX #6: Protected with a secret key via environment variable — remove after first run
-@app.route('/database-setup-migrate', methods=['GET'])
+# --- OPERATOR-ONLY INITIAL BUILDING SETUP ---
+@app.route('/database-setup-migrate', methods=['POST'])
 def database_setup_migrate():
-    setup_key = request.args.get('key')
+    setup_key = request.headers.get('X-Setup-Key', '')
     expected_key = os.environ.get('SETUP_SECRET_KEY')
 
-    # Block access if no secret is configured or keys don't match
-    if not expected_key or setup_key != expected_key:
+    if not expected_key or not secrets.compare_digest(setup_key, expected_key):
         return jsonify({"status": "error", "message": "Unauthorized"}), 403
 
-    with app.app_context():
-        db.create_all()
+    admin_email = os.environ.get('INITIAL_ADMIN_EMAIL')
+    admin_password = os.environ.get('INITIAL_ADMIN_PASSWORD')
+    if bool(admin_email) != bool(admin_password):
+        return jsonify({
+            "status": "error",
+            "message": "INITIAL_ADMIN_EMAIL and INITIAL_ADMIN_PASSWORD must both be configured."
+        }), 400
 
-        if not Apartment.query.first():
-            print("Creating Building Flats...")
-            floors = 5
-            units = ['A', 'B']
-            for f in range(1, floors + 1):
-                for u in units:
-                    unit_num = f"{f}{u}"
-                    db.session.add(Apartment(unit_number=unit_num, floor=f))
-            db.session.commit()
+    if admin_email:
+        existing_admin = User.query.filter_by(email=admin_email).first()
+        if existing_admin and existing_admin.role != 'admin':
+            return jsonify({"status": "error", "message": "The configured admin email belongs to a non-admin user."}), 409
 
-        admin = User.query.filter_by(email="admin@bms.com").first()
-        if not admin:
-            admin = User(full_name="System Admin", email="admin@bms.com", role="admin", must_change_password=False)
-            db.session.add(admin)
+    if not Apartment.query.first():
+        floors = 5
+        units = ['A', 'B']
+        for floor in range(1, floors + 1):
+            for unit in units:
+                unit_number = f"{floor}{unit}"
+                db.session.add(Apartment(unit_number=unit_number, floor=floor))
 
-        admin.password_hash = generate_password_hash("ABCdef123@")
-        db.session.commit()
-        print("✅ ADMIN READY")
+    if admin_email and not existing_admin:
+        db.session.add(User(
+            full_name="System Admin",
+            email=admin_email,
+            password_hash=generate_password_hash(admin_password),
+            role="admin",
+            must_change_password=False
+        ))
 
-    return jsonify({"status": "success", "message": "PostgreSQL Setup Complete! Tables and Admin created."})
+    db.session.commit()
+    return jsonify({"status": "success", "message": "Building setup complete."})
 
 
 # --- APP RUNNER ---

@@ -52,7 +52,24 @@ To create a production build:
 npm run build
 ```
 
-The built files will be in the `dist` directory.
+The built files will be in the `dist` directory. For a deployed frontend, configure
+`VITE_API_URL` to the backend origin (for example, `https://<your-backend-host>`,
+without a trailing slash or `/api`). The same value is used for REST and Socket.IO.
+When unset, the app uses `http://localhost:5000` for local development.
+
+## Backend Configuration
+
+The backend creates missing database tables when it starts. In production, set:
+
+- `DATABASE_URL` to the production database connection string. SQLite is only a local-development fallback.
+- `JWT_SECRET_KEY` to a stable, private signing key. Keep it unchanged across restarts and workers.
+
+To initialize an empty building, an operator can make a one-time `POST` to
+`/database-setup-migrate` with `X-Setup-Key` set to the backend's `SETUP_SECRET_KEY`.
+This seeds the default 10 apartments only if no apartments exist. To create the initial
+administrator as part of this step, configure both `INITIAL_ADMIN_EMAIL` and
+`INITIAL_ADMIN_PASSWORD`; an existing account is never reset. The setup key is not
+required for normal API startup or reads.
 
 ## Project Structure
 
@@ -82,24 +99,19 @@ frontend/
 └── README.md
 ```
 
-## Default Admin Credentials
-
-- Email: `admin@bms.com`
-- Password: `supersecure`
-
 ## API Endpoints
 
-The frontend communicates with the backend API at `http://localhost:5000`:
+The active app uses `VITE_API_URL` as its backend origin and calls:
 
-- `POST /register` - User registration
-- `POST /login` - User login
-- `GET /api/user_info` - Get user information
-- `POST /api/maintenance` - Create maintenance request
-- `GET /api/maintenance` - Get maintenance requests
-- `GET /api/notices` - Get building notices
-- `POST /api/admin/notices` - Post notice (admin only)
-- `POST /api/admin/assign_apartment` - Assign apartment (admin only)
-- `GET /api/apartments/vacant` - Get vacant apartments
+- `POST /login`
+- `GET /api/user_info`, `GET /api/stats`
+- `GET /api/notices`, `POST /api/admin/notices`, `DELETE /api/notices/{id}`
+- `GET /api/apartments/vacant`
+- `GET /api/admin/users`, `POST /api/admin/add_family`, `DELETE /api/admin/user/{id}`
+- `POST /api/admin/private_notice`, `GET /api/my_private_notices`
+- `GET/POST /api/complaints`, `PUT /api/complaints/{id}`
+- `GET /api/messages`, `POST /api/change_password`
+- Socket.IO events: `send_message` and `receive_message`
 
 ## Technologies Used
 
